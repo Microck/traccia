@@ -433,3 +433,20 @@ keeps every node glyph visible while reducing the expensive detail layers:
    debounce a canvas resize plus `resetView`, so switching between desktop
    and mobile keeps the full public atlas in frame instead of preserving a
    stale transform from the previous viewport.
+
+7. **Intro rendering budget**: The 5.2-second center-out reveal uses
+   viewport-sized canvas buffers while navigation is blocked. Its camera
+   advances only when canvas and SVG are painted together, at the existing
+   33 ms paint interval. The large drag reserve is restored before navigation
+   resumes, so interactive pan coverage stays unchanged. Node reveal timing
+   is cached for the intro, and interpolated positions are shared within a
+   frame. Invisible intro glyphs and branches skip geometry and drawing work;
+   the full graph remains available when the reveal completes. Reduced-motion
+   users continue to skip the intro.
+
+   `uv run pytest -q tests/test_viewer_intro.py` exercises the exported
+   JavaScript in Node with in-memory canvas and DOM surfaces. It checks reveal
+   geometry, cache invalidation, reduced motion, and the transition back to
+   padded navigation buffers. The synthetic browser suite also runs the intro
+   with motion enabled. Runtime operation counts describe rendering work;
+   they are not browser frame-rate measurements.

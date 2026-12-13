@@ -353,7 +353,7 @@ VIEWER_HTML = """\
 </aside>
 
 <script src="assets/sfx.js?v=20260629-tutorial-1" defer></script>
-<script src="assets/viewer.js?v=20260629-tutorial-1" defer></script>
+<script src="assets/viewer.js?v=20261213-intro-performance-1" defer></script>
 </body>
 </html>
 """
@@ -3193,6 +3193,7 @@ VIEWER_JS = """\
       endView: cloneViewState(viewState),
     };
     document.body.classList.add("viewer-intro");
+    resizeCanvas();
     setViewImmediate(graphIntro.startView);
     renderGraph();
 
@@ -3201,18 +3202,19 @@ VIEWER_JS = """\
       if (graphIntro.startedAt == null) graphIntro.startedAt = now;
       var raw = (now - graphIntro.startedAt) / graphIntro.duration;
       graphIntro.progress = Math.max(0, Math.min(1, raw));
-      setViewImmediate(graphIntroViewState());
       var shouldPaint = graphIntro.lastPaintAt == null ||
         now - graphIntro.lastPaintAt >= GRAPH_INTRO_FRAME_MS ||
         graphIntro.progress >= 1;
       if (shouldPaint) {
         graphIntro.lastPaintAt = now;
+        // Advance the camera with the pixels so SVG and canvas stay aligned
+        // on animation frames between the throttled paints.
+        setViewImmediate(graphIntroViewState());
         renderCanvas();
-        applyFocusDisplayToSvg();
         syncGraphIntroSvgOverlay();
         renderMinimapViewport();
+        applyViewTransform();
       }
-      applyViewTransform();
       if (graphIntro.progress < 1) {
         graphIntroFrame = requestAnimationFrame(step);
         return;
@@ -3221,7 +3223,12 @@ VIEWER_JS = """\
       setViewImmediate(graphIntro.endView);
       graphIntro = null;
       document.body.classList.remove("viewer-intro");
+      resizeCanvas();
       renderGraph();
+      // Resizing clears both buffers. Paint the restored navigation cache in
+      // this frame, before the next browser paint can expose an empty canvas.
+      renderCanvas();
+      canvasRedrawPending = false;
       renderMinimap();
     }
 
@@ -3333,8 +3340,37 @@ VIEWER_JS = """\
     return !isGraphIntroActive() || graphIntro.progress >= 0.84;
   }
 
+  function graphIntroGeometryCache() {
+    if (!isGraphIntroActive()) return null;
+    // Schedules belong to the layout; geometry belongs to one intro progress.
+    // Keeping both on graphIntro also releases them on completion or restart.
+    var positions = layoutCache && layoutCache.positions;
+    var parents = layoutCache && layoutCache.branchParents;
+    var cache = graphIntro.geometryCache;
+    if (!cache || cache.layout !== layoutCache || cache.positions !== positions || cache.parents !== parents) {
+      cache = graphIntro.geometryCache = {
+        layout: layoutCache,
+        positions: positions,
+        parents: parents,
+        depths: new Map(),
+        timings: new Map(),
+        progress: new Map(),
+        points: new Map(),
+        frameProgress: null,
+      };
+    }
+    if (cache.frameProgress !== graphIntro.progress) {
+      cache.frameProgress = graphIntro.progress;
+      cache.progress.clear();
+      cache.points.clear();
+    }
+    return cache;
+  }
+
   function graphIntroDepth(id) {
     if (!layoutCache || !id || id === "__tree_root__") return 0;
+    var cache = graphIntroGeometryCache();
+    if (cache && cache.depths.has(id)) return cache.depths.get(id);
     var depth = 0;
     var current = id;
     var seen = new Set();
@@ -3342,38 +3378,49 @@ VIEWER_JS = """\
       seen.add(current);
       depth += 1;
       current = layoutCache.branchParents[current];
-      if (depth >= 4) return 4;
+      if (depth >= 4) break;
     }
-    return Math.min(depth || 3, 4);
+    depth = Math.min(depth || 3, 4);
+    if (cache) cache.depths.set(id, depth);
+    return depth;
   }
 
   function graphIntroNodeProgress(id) {
     if (!isGraphIntroActive()) return 1;
     if (id === "__tree_root__") return 1;
-    var depth = graphIntroDepth(id);
-    var target = layoutCache && layoutCache.positions ? layoutCache.positions[id] : null;
-    var angle = target && Number.isFinite(target.angle) ? target.angle : seededUnit(id, 83) * Math.PI * 2;
-    var directionalDelay = (angle + Math.PI) / (Math.PI * 2);
-    var jitterDelay = seededUnit(id, 89);
-    var start;
-    var span;
+    var cache = graphIntroGeometryCache();
+    if (cache.progress.has(id)) return cache.progress.get(id);
+    var timing = cache.timings.get(id);
+    if (!timing) {
+      var depth = graphIntroDepth(id);
+      var target = layoutCache && layoutCache.positions ? layoutCache.positions[id] : null;
+      var angle = target && Number.isFinite(target.angle) ? target.angle : seededUnit(id, 83) * Math.PI * 2;
+      var directionalDelay = (angle + Math.PI) / (Math.PI * 2);
+      var jitterDelay = seededUnit(id, 89);
+      var start;
+      var span;
 
-    if (depth === 1) {
-      // First expansion: after the root camera move, reveal the main skill
-      // areas as a readable ring before the full graph appears.
-      start = 0.34 + directionalDelay * 0.08 + jitterDelay * 0.035;
-      span = 0.2;
-    } else {
-      // Final expansion: topics lead very slightly, then skill nodes waterfall
-      // around the ring. This keeps the 12k-node reveal legible without
-      // scheduling thousands of individual animations.
-      start = 0.64 + Math.max(0, depth - 2) * 0.025 +
-        directionalDelay * 0.075 + jitterDelay * 0.035;
-      span = depth === 2 ? 0.24 : depth === 3 ? 0.21 : 0.18;
+      if (depth === 1) {
+        // First expansion: after the root camera move, reveal the main skill
+        // areas as a readable ring before the full graph appears.
+        start = 0.34 + directionalDelay * 0.08 + jitterDelay * 0.035;
+        span = 0.2;
+      } else {
+        // Final expansion: topics lead very slightly, then skill nodes waterfall
+        // around the ring. This keeps the 12k-node reveal legible without
+        // scheduling thousands of individual animations.
+        start = 0.64 + Math.max(0, depth - 2) * 0.025 +
+          directionalDelay * 0.075 + jitterDelay * 0.035;
+        span = depth === 2 ? 0.24 : depth === 3 ? 0.21 : 0.18;
+      }
+      timing = { start: start, span: span };
+      cache.timings.set(id, timing);
     }
 
-    var t = (graphIntro.progress - start) / span;
-    return easeOutCubic(Math.max(0, Math.min(1, t)));
+    var t = (graphIntro.progress - timing.start) / timing.span;
+    var progress = easeOutCubic(Math.max(0, Math.min(1, t)));
+    cache.progress.set(id, progress);
+    return progress;
   }
 
   function graphIntroOriginPoint() {
@@ -3381,13 +3428,17 @@ VIEWER_JS = """\
     return layoutCache.positions.__tree_root__ || { x: 0, y: 0, angle: -Math.PI / 2, radius: 0 };
   }
 
-  function graphIntroDisplayPoint(id, target, seen) {
+  function graphIntroDisplayPoint(id, target, seen, traversal) {
     if (!isGraphIntroActive() || !target) return target;
+    var cache = graphIntroGeometryCache();
+    var cached = cache.points.get(id);
+    if (cached && cached.target === target) return cached.point;
     var pathSeen = seen || new Set();
+    var path = traversal || { cyclic: false };
     if (id) pathSeen.add(id);
-    var origin = graphIntroSpawnPoint(id, pathSeen);
+    var origin = graphIntroSpawnPoint(id, pathSeen, path);
     var t = graphIntroNodeProgress(id);
-    return {
+    var point = {
       x: lerp(origin.x, target.x, t),
       y: lerp(origin.y, target.y, t),
       angle: Number.isFinite(target.angle) ? target.angle : Math.atan2(target.y / 0.92, target.x),
@@ -3397,13 +3448,21 @@ VIEWER_JS = """\
         t
       ),
     };
+    // A cyclic branch's fallback origin depends on the traversal path. Keep
+    // that defensive behavior; only reuse points from acyclic parent chains.
+    if (!path.cyclic) cache.points.set(id, { target: target, point: point });
+    return point;
   }
 
-  function graphIntroSpawnPoint(id, seen) {
+  function graphIntroSpawnPoint(id, seen, traversal) {
     var root = graphIntroOriginPoint();
     if (!layoutCache || !layoutCache.positions || !layoutCache.branchParents || !id) return root;
     var parentId = layoutCache.branchParents[id];
-    if (!parentId || parentId === id || seen.has(parentId)) return root;
+    if (!parentId) return root;
+    if (parentId === id || seen.has(parentId)) {
+      if (traversal) traversal.cyclic = true;
+      return root;
+    }
     var parentTarget = layoutCache.positions[parentId];
     if (!parentTarget) return root;
 
@@ -3412,7 +3471,7 @@ VIEWER_JS = """\
     // final wave read as branches growing outward instead of particles flying
     // from the center.
     seen.add(parentId);
-    return graphIntroDisplayPoint(parentId, parentTarget, seen);
+    return graphIntroDisplayPoint(parentId, parentTarget, seen, traversal);
   }
 
   function graphIntroAlpha(id) {
@@ -3480,6 +3539,9 @@ VIEWER_JS = """\
   }
 
   function canvasCachePadForRect(rect) {
+    // The intro repaints each camera step and blocks drag input. It needs no
+    // offscreen drag reserve; restore that reserve once navigation is enabled.
+    if (isGraphIntroActive()) return 0;
     // The backing bitmap needs to cover likely drag distance, not just the
     // visible viewport. If this pad is too small the interaction path outruns
     // the cached pixels and the page exposes checkerboard-like empty chunks.
@@ -4936,10 +4998,12 @@ VIEWER_JS = """\
 
     // --- Draw nodes ---
     getCanvasDrawNodes().forEach(function (node) {
-      var p = getDisplayPoint(node.id);
-      if (!p) return;
       if (!canvasNodeIds.has(node.id)) return;
       if (isNodeCollapsed(node)) return;
+      var displayAlpha = getDisplayAlpha(node.id);
+      if (isGraphIntroActive() && displayAlpha <= 0.01) return;
+      var p = getDisplayPoint(node.id);
+      if (!p) return;
 
       var color = nodeColorHex(node);
       var detail = nodeDrawDetailState(node);
@@ -4949,8 +5013,6 @@ VIEWER_JS = """\
       var lowDetail = detail.lowDetail;
       var mediumDetail = detail.mediumDetail;
       var stale = isStale(node);
-      var displayAlpha = getDisplayAlpha(node.id);
-      if (isGraphIntroActive() && displayAlpha <= 0.01) return;
       var drawR = nodeVisualRadius(node);
 
       // Glow for selected/focused nodes.
@@ -5520,12 +5582,14 @@ VIEWER_JS = """\
       if (node.kind !== "tree-root" && isDomainCollapsed(node._visualGroup)) {
         if (node.kind !== "skill-area") return;
       }
+      var displayAlpha = getDisplayAlpha(node.id);
+      if (isGraphIntroActive() && displayAlpha === 0) return;
       var p = getDisplayPoint(node.id);
       if (!p) return;
       if (!pointInBounds(p, bounds) && node.kind !== "tree-root") return;
       var r = treeNodeRadius(node);
       var color = node.kind === "tree-root" ? "#4f9b86" : nodeColorHex(node);
-      ctx.globalAlpha = getDisplayAlpha(node.id) * (node.kind === "branch-topic" && viewState.scale < 0.16 ? 0.72 : 1);
+      ctx.globalAlpha = displayAlpha * (node.kind === "branch-topic" && viewState.scale < 0.16 ? 0.72 : 1);
       ctx.beginPath();
       ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
       ctx.fillStyle = node.kind === "tree-root" ? "#111d1a" : "#111315";
@@ -5537,13 +5601,13 @@ VIEWER_JS = """\
       if (node.kind === "tree-root" || node.kind === "skill-area") {
         ctx.beginPath();
         ctx.arc(p.x, p.y, r + (node.kind === "tree-root" ? 9 : 6), 0, Math.PI * 2);
-        ctx.globalAlpha = 0.38 * getDisplayAlpha(node.id);
+        ctx.globalAlpha = 0.38 * displayAlpha;
         ctx.stroke();
         ctx.globalAlpha = 1;
       }
       if (shouldRenderSyntheticTreeLabel(node)) {
         ctx.fillStyle = "#ece9e0";
-        ctx.globalAlpha = getDisplayAlpha(node.id) * (node.kind === "branch-topic" ? 0.7 : 0.88);
+        ctx.globalAlpha = displayAlpha * (node.kind === "branch-topic" ? 0.7 : 0.88);
         var labelSize = node.kind === "tree-root" ? 18 : node.kind === "branch-topic" ? 12 : 14;
         var labelPoint = syntheticTreeLabelPoint(node, p, r);
         var labelBox = syntheticTreeLabelBox(node, p, r);
@@ -5674,6 +5738,11 @@ VIEWER_JS = """\
     ctx.lineCap = "round";
     (layoutCache.treeLinks || []).forEach(function (link) {
       if (!treeLinkVisible(link, canvasNodeIds)) return;
+      var displayAlpha = canBatch ? 1 : Math.min(getDisplayAlpha(link.fromId), getDisplayAlpha(link.toId));
+      var alpha = Math.min(1, viewSettings.lineStrength * displayAlpha * (lowDetail ?
+        (link.depth === 3 ? 0.2 : 0.36) :
+        (link.depth === 3 ? 0.28 : 0.46)));
+      if (alpha <= 0.01) return;
       var from = getDisplayPoint(link.fromId);
       var to = getDisplayPoint(link.toId);
       if (!from || !to) return;
@@ -5681,11 +5750,6 @@ VIEWER_JS = """\
 
       var color = resolvedVisualGroupColors[link.area] || "#38796c";
       var lineWidth = (link.depth === 1 ? 1.55 : link.depth === 2 ? 1.16 : 0.82) * widthScale;
-      var displayAlpha = canBatch ? 1 : Math.min(getDisplayAlpha(link.fromId), getDisplayAlpha(link.toId));
-      var alpha = Math.min(1, viewSettings.lineStrength * displayAlpha * (lowDetail ?
-        (link.depth === 3 ? 0.2 : 0.36) :
-        (link.depth === 3 ? 0.28 : 0.46)));
-      if (alpha <= 0.01) return;
       if (canBatch) {
         var key = link.area + "|" + link.depth;
         var batch = batchedLinks[key];

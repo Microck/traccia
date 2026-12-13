@@ -1059,7 +1059,7 @@ def test_viewer_animates_loader_into_center_out_tree_reveal(tmp_path: Path) -> N
     assert "function graphIntroDisplayPoint" in js
     assert "function graphIntroSpawnPoint" in js
     assert "var parentId = layoutCache.branchParents[id];" in js
-    assert "return graphIntroDisplayPoint(parentId, parentTarget, seen);" in js
+    assert "return graphIntroDisplayPoint(parentId, parentTarget, seen, traversal);" in js
     assert "function graphIntroNodeProgress" in js
     assert "function easeOutCubic" in js
     assert "directionalDelay" in js
