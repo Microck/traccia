@@ -70,3 +70,55 @@ test('admin hide and feature decisions download as real curation JSON',async({ap
  expect(saved.nodes[fixture.adminNode.id].hidden).toBe(true);
  expect(saved.nodes[fixture.adminNode.id].featured).toBe(true);
 });
+
+test('intro uses viewport buffers and restores a painted interactive map',async({app,browser})=>{
+ await browser.setViewport({width:1280,height:720});
+ await browser.emulateMedia({reducedMotion:'no-preference'});
+ await app.open('/viewer-public/');
+ await expect(browser.locator('body.viewer-intro')).toBeVisible();
+ const result=await browser.evaluate(async()=>{
+  // Keep the first-run tutorial from covering the map after this intro.
+  localStorage.setItem('traccia.viewer.tutorial.dismissed.v1','1');
+  const viewport=document.getElementById('canvas')!;
+  const canvas=document.getElementById('graph-canvas') as HTMLCanvasElement;
+  const dpr=Math.min(devicePixelRatio||1,1.35);
+  const start={width:canvas.width,height:canvas.height,viewport:viewport.getBoundingClientRect().toJSON()};
+  viewport.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,cancelable:true,button:0,clientX:600,clientY:350}));
+  const blockedDuringIntro=!viewport.classList.contains('panning');
+  function completedFrame(){
+   const node=document.querySelector<SVGGElement>('#graph-nodes .graph-node')!;
+   const nodeRect=node.getBoundingClientRect();
+   const canvasRect=canvas.getBoundingClientRect();
+   const x=Math.floor((nodeRect.x+nodeRect.width/2-canvasRect.x)*dpr);
+   const y=Math.floor((nodeRect.y+nodeRect.height/2-canvasRect.y)*dpr);
+   const pixel=canvas.getContext('2d')!.getImageData(x,y,1,1).data;
+   const matrix=(document.getElementById('graph-zoom') as unknown as SVGGElement).transform.baseVal.consolidate()!.matrix;
+   return {width:canvas.width,height:canvas.height,painted:pixel[3]>0,finite:[matrix.a,matrix.d,matrix.e,matrix.f].every(Number.isFinite)};
+  }
+  // Mutation delivery occurs before the next animation frame. A deferred
+  // repaint after resizing would therefore be caught here as transparent.
+  const end=await new Promise<ReturnType<typeof completedFrame>>((resolve,reject)=>{
+   const timeout=setTimeout(()=>{observer.disconnect();reject(Error('intro did not finish'));},10000);
+   const observer=new MutationObserver(()=>{
+    if(document.body.classList.contains('viewer-intro'))return;
+    observer.disconnect();clearTimeout(timeout);resolve(completedFrame());
+   });
+   observer.observe(document.body,{attributes:true,attributeFilter:['class']});
+   if(!document.body.classList.contains('viewer-intro')){
+    observer.disconnect();clearTimeout(timeout);reject(Error('intro finished before observation'));
+   }
+  });
+  viewport.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,cancelable:true,button:0,clientX:600,clientY:350}));
+  const canPanAfter=viewport.classList.contains('panning');
+  window.dispatchEvent(new MouseEvent('mouseup',{bubbles:true,button:0,clientX:600,clientY:350}));
+  return {start,end,dpr,blockedDuringIntro,canPanAfter};
+ });
+ expect(result.start.width).toBe(Math.floor(result.start.viewport.width*result.dpr));
+ expect(result.start.height).toBe(Math.floor(result.start.viewport.height*result.dpr));
+ expect(result.end.width).toBeGreaterThan(result.start.width);
+ expect(result.end.height).toBeGreaterThan(result.start.height);
+ expect(result.end.painted).toBe(true);
+ expect(result.end.finite).toBe(true);
+ expect(result.blockedDuringIntro).toBe(true);
+ expect(result.canPanAfter).toBe(true);
+});
